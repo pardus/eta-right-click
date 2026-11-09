@@ -49,21 +49,37 @@ except Exception as err:
     debug_log(err)
 
 
-runtime_dir = "/run/etap/right-click"
-os.makedirs(f"{runtime_dir}/disable", exist_ok=True)
-os.chmod(f"{runtime_dir}/disable", 0o1777)
+lock = threading.Lock()
+
+service_enabled = True
+def _socket_server():
+    global service_enabled
+    socket_path = "/run/etap/eta-right-click/service.sock"
+    os.makedirs(os.path.dirname(socket_path), exist_ok=True)
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(socket_path)
+    server.listen(1)
+    os.chmod(socket_path, 0o1777)
+
+    def _handler(connection, client_address):
+        data = connection.recv(1024)
+        with lock:
+            service_enabled = (data == b"enable")
+            print("status:", service_enabled)
+        connection.close()
+
+    while True:
+        connection, client_address = server.accept()
+        threading.Thread(target=_handler, args=(connection, client_address,)).start()
+
+threading.Thread(target=_socket_server).start()
 
 def check_disable():
-    if not os.path.isdir(f"{runtime_dir}/disable"):
-        print("enable: runtime missing")
-        return False
     disabled = False
-    for pid in os.listdir(f"{runtime_dir}/disable"):
-        if os.path.isdir(f"/proc/{pid}"):
-            print("disable: block by "+ pid)
-            disabled = True
-        else:
-            os.unlink(f"{runtime_dir}/disable/{pid}")
+    with lock:
+        disabled = not service_enabled
     return disabled
 
 class Device:

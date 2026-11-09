@@ -14,7 +14,7 @@
 #include <signal.h>
 #include <pthread.h>
 
-#define SOCKET_PATH "/run/eta-click.sock"
+#define SOCKET_PATH "/run/etap/eta-right-click/click.sock"
 
 struct event {
     int ev_type;
