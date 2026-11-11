@@ -19,6 +19,11 @@ install_subdir(
     strip_directory: true
 )
 
+install_subdir(
+    'agent',
+    install_dir: get_option('prefix') / 'share/eta/eta-right-click',
+)
+
 
 install_data(
     'data/default.conf',
@@ -29,6 +34,12 @@ install_data(
 install_data(
     'data/eta-right-click-settings.desktop',
     install_dir: get_option('prefix') / 'share/applications'
+)
+
+install_data(
+    'data/xinitrc.sh',
+    install_dir: '/etc/X11/Xsession.d/',
+    rename: '99eta-right-click'
 )
 
 install_data(

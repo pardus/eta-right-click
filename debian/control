@@ -10,6 +10,7 @@ Package: eta-right-click
 Architecture: any
 Depends: ${misc:Depends},
          libc6,
-         python3-evdev
+         python3-evdev,
+         python3-xlib
 Description: Long press right click event emulator.
  Emulate right click when long press.

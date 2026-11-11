@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import configparser
+import json
 import math
 import os
 import random
@@ -34,6 +35,7 @@ EVENT_RELEASE = "ignore"
 EVENT_TAP = "ignore"
 DELAY_MODE = False
 EVENT_FILTER = True
+IGNORE_CLASSES = []
 
 try:
     config = configparser.ConfigParser()
@@ -48,26 +50,103 @@ try:
 except Exception as err:
     debug_log(err)
 
+IGNORE_CLASSES = []
+with open(os.path.join(os.path.dirname(__file__), "ignore-classes.list"), "r") as f:
+    IGNORE_CLASSES += f.read().strip().split("\n")
+
 
 lock = threading.Lock()
 
 service_enabled = True
+
+agent_connections = []
+agent_connection_lock = threading.Lock()
+agent_query_lock = threading.Lock()
+
+def _set_agent_connection(connection):
+    with agent_connection_lock:
+        agent_connections.append(connection)
+
+def _clear_agent_connection(connection):
+    with agent_connection_lock:
+        if connection in agent_connections:
+            agent_connections.remove(connection)
+    try:
+        connection.close()
+    except OSError:
+        pass
+
+def query_agent(x, y, max_x, max_y, timeout=0.25):
+    with agent_query_lock:
+        with agent_connection_lock:
+            connections = list(agent_connections)
+        for connection in connections:
+            try:
+                connection.settimeout(timeout)
+                request = json.dumps({
+                    "name": "window",
+                    "x": x,
+                    "y": y,
+                    "w": max_x,
+                    "h": max_y,
+                }) + "\n"
+                connection.sendall(request.encode())
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = connection.recv(1024)
+                    if not chunk:
+                        raise ConnectionError("agent disconnected")
+                    data += chunk
+                    if len(data) > 4096:
+                        raise ConnectionError("agent response too large")
+                window = json.loads(data.decode("utf-8", errors="ignore").strip())
+            except (OSError, ValueError):
+                _clear_agent_connection(connection)
+                continue
+            if window:
+                return window
+        return None
+
+def is_ignored_window(dev):
+    x, y = int(dev.pos[0]), int(dev.pos[1])
+    max_x, max_y = int(dev.abs_max[0]), int(dev.abs_max[1])
+
+    window = query_agent(x, y, max_x, max_y)
+    debug_log("window", window)
+    if not isinstance(window, dict):
+        return False
+    wm_class = window.get("class") or []
+    if isinstance(wm_class, str):
+        wm_class = wm_class.split("|")
+    classes = [str(item).strip().lower() for item in wm_class if item]
+    return any(item in IGNORE_CLASSES for item in classes)
+
 def _socket_server():
-    global service_enabled
     socket_path = "/run/etap/eta-right-click/service.sock"
-    os.makedirs(os.path.dirname(socket_path), exist_ok=True)
+    socket_dir = os.path.dirname(socket_path)
+    for path in (os.path.dirname(socket_dir), socket_dir):
+        os.makedirs(path, exist_ok=True)
+        try:
+            os.chmod(path, 0o755)
+        except OSError:
+            pass
     if os.path.exists(socket_path):
         os.unlink(socket_path)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(socket_path)
-    server.listen(1)
     os.chmod(socket_path, 0o1777)
+    server.listen(5)
 
     def _handler(connection, client_address):
-        data = connection.recv(1024)
-        with lock:
-            service_enabled = (data == b"enable")
-            print("status:", service_enabled)
+        global service_enabled
+        connection.settimeout(5)
+        data = b""
+        while b'\n' not in data:
+            data += connection.recv(4096)
+        if data == b"agent\n":
+            connection.settimeout(None)
+            _set_agent_connection(connection)
+            return
         connection.close()
 
     while True:
@@ -75,12 +154,6 @@ def _socket_server():
         threading.Thread(target=_handler, args=(connection, client_address,)).start()
 
 threading.Thread(target=_socket_server).start()
-
-def check_disable():
-    disabled = False
-    with lock:
-        disabled = not service_enabled
-    return disabled
 
 class Device:
 
@@ -153,8 +226,6 @@ class Device:
 
     def right_click_handler(self, eid):
         if self.event_id != eid:
-            return
-        if check_disable():
             return
         self.lock = True
         debug_log('event::hold')
@@ -263,6 +334,11 @@ class Device:
             self.event_id += 1
             return False
         if self.is_pressed(self.cur_event):
+            if is_ignored_window(self):
+                self.saved_events.append((self.cur_event, time.time()))
+                self.cur_event = []
+                self.event_id += 1
+                return False
             debug_log("press", self.pos, self.pos_begin, self.num_of_touch)
             self.pos_begin[0] = self.pos[0]
             self.pos_begin[1] = self.pos[1]
