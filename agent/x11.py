@@ -2,11 +2,13 @@
 """X11 helper agent for eta-right-click."""
 
 import json
+import select
 import socket
 import sys
 import time
 
 from Xlib.display import Display
+from Xlib.error import ConnectionClosedError
 
 SERVICE_SOCKET = "/run/etap/eta-right-click/service.sock"
 RECONNECT_DELAY = 1
@@ -16,14 +18,9 @@ _display = None
 _root = None
 
 
-def _get_root(reset=False):
+def _get_root():
     """Return the X root window, opening the display connection on first use."""
     global _display, _root
-
-    if reset:
-        _display = None
-        _root = None
-        return None
 
     if _root is None:
         _display = Display()
@@ -109,57 +106,73 @@ def get_window(x, y):
 def _serve_connection(sock):
     """Answer window queries from the service until the socket closes."""
     buffer = b""
+    display = _get_root().display
 
     while True:
-        data = sock.recv(1024)
-        if not data:
-            return
-        buffer += data
+        readable, _, _ = select.select([sock, display.fileno()], [], [])
 
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
-
+        if display.fileno() in readable:
             try:
-                request = json.loads(line.decode("utf-8", errors="ignore"))
-                if not isinstance(request, dict) or request.get("name") != "window":
-                    raise ValueError("unknown request")
-                x, y, max_x, max_y = (
-                    int(request[key]) for key in ("x", "y", "w", "h")
-                )
-                if max_x <= 0 or max_y <= 0:
-                    raise ValueError("invalid range")
-
-                # Scale the device coordinates to screen pixels.
-                screen = _get_root().get_geometry()
-                pixel_x = int((x * screen.width) / max_x)
-                pixel_y = int((y * screen.height) / max_y)
-                pixel_x = max(0, min(pixel_x, screen.width - 1))
-                pixel_y = max(0, min(pixel_y, screen.height - 1))
-                window = get_window(pixel_x, pixel_y)
-            except (KeyError, TypeError, ValueError):
-                # Malformed request: reply with "no window".
-                response = None
+                while display.pending_events():
+                    display.next_event()
             except Exception:
-                # X connection problem: reconnect lazily on the next request.
-                _get_root(reset=True)
-                response = None
-            else:
-                if window:
-                    wm_class = window.get("class") or []
-                    response = {
-                        "class": [str(item) for item in wm_class if item],
-                        "x": window.get("x"),
-                        "y": window.get("y"),
-                        "w": window.get("w"),
-                        "h": window.get("h"),
-                    }
-                else:
+                sys.exit(0)
+
+        if sock in readable:
+            data = sock.recv(1024)
+            if not data:
+                return
+            buffer += data
+
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+
+                try:
+                    request = json.loads(line.decode("utf-8", errors="ignore"))
+                    if not isinstance(request, dict) or request.get("name") != "window":
+                        raise ValueError("unknown request")
+                    x, y, max_x, max_y = (
+                        int(request[key]) for key in ("x", "y", "w", "h")
+                    )
+                    if max_x <= 0 or max_y <= 0:
+                        raise ValueError("invalid range")
+
+                    # Scale the device coordinates to screen pixels.
+                    screen = _get_root().get_geometry()
+                    pixel_x = int((x * screen.width) / max_x)
+                    pixel_y = int((y * screen.height) / max_y)
+                    pixel_x = max(0, min(pixel_x, screen.width - 1))
+                    pixel_y = max(0, min(pixel_y, screen.height - 1))
+                    window = get_window(pixel_x, pixel_y)
+                except (KeyError, TypeError, ValueError):
+                    # Malformed request: reply with "no window".
                     response = None
+                except ConnectionClosedError:
+                    sys.exit(0)
+                except Exception:
+                    # Check if X11 connection is still alive; exit if closed.
+                    try:
+                        _get_root().display.sync()
+                    except Exception:
+                        sys.exit(0)
+                    response = None
+                else:
+                    if window:
+                        wm_class = window.get("class") or []
+                        response = {
+                            "class": [str(item) for item in wm_class if item],
+                            "x": window.get("x"),
+                            "y": window.get("y"),
+                            "w": window.get("w"),
+                            "h": window.get("h"),
+                        }
+                    else:
+                        response = None
 
-            sock.sendall((json.dumps(response) + "\n").encode("utf-8"))
+                sock.sendall((json.dumps(response) + "\n").encode("utf-8"))
 
-        if len(buffer) > MAX_MESSAGE_SIZE:
-            return
+            if len(buffer) > MAX_MESSAGE_SIZE:
+                return
 
 
 def serve():
@@ -167,7 +180,7 @@ def serve():
     try:
         _get_root()
     except Exception:
-        pass
+        sys.exit(1)
 
     while True:
         try:
@@ -176,7 +189,10 @@ def serve():
                 sock.sendall(b"agent\n")
                 _serve_connection(sock)
         except Exception:
-            pass
+            try:
+                _get_root().display.sync()
+            except Exception:
+                sys.exit(0)
         time.sleep(RECONNECT_DELAY)
 
 
@@ -185,3 +201,4 @@ if __name__ == "__main__":
         print(get_window(int(sys.argv[1]), int(sys.argv[2])))
     else:
         serve()
+
