@@ -336,6 +336,7 @@ class Device:
         if self.is_pressed(self.cur_event):
             if is_ignored_window(self):
                 self.saved_events.append((self.cur_event, time.time()))
+                self.do_event('press')
                 self.cur_event = []
                 self.event_id += 1
                 return False
